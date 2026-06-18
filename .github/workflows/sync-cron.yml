@@ -1,0 +1,79 @@
+name: Sync vendors + keep Render awake
+
+# Runs every 10 minutes. The previous version called the Render API to do
+# the sync, but Render free tier reaps workers after ~50s of inactivity
+# and the Hunar pull can take 5+ minutes — workers were getting killed
+# mid-flight, leaving zombie 'running' rows in sync_runs and stale data.
+#
+# This version runs the Python sync script directly inside the GH Actions
+# runner (15-min default timeout, plenty for our use). Render is only
+# pinged to keep its dyno warm for the dashboard reads.
+#
+# REQUIRED REPOSITORY SECRETS (Settings → Secrets and variables → Actions):
+#   DATABASE_URL        Supabase Postgres URL (postgresql+asyncpg://...)
+#                       — same one Render uses, copy from Render env
+#   HUNAR_API_KEY       Hunar Voice API key
+#                       — same one Render uses, copy from Render env
+#   API_BASE            https://ai-calling-dashboard-api.onrender.com
+#                       (used only for the keep-warm ping, optional)
+
+# Cron interval: every 30 min instead of 10. Hunar's /calls/ has been
+# observed taking up to 7 minutes per page, so 10-min cycles were too
+# aggressive — they'd cancel each other before completing. 30 min is a
+# safer cadence given the API's actual response times.
+on:
+  # Schedule disabled 2026-05-12: replaced by Cloudflare Workers cron
+  # (ai-dashboard-cron). This workflow is kept for manual triggers only.
+  # schedule:
+  #   - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+# Concurrency: do NOT cancel in-progress runs anymore. Previously a slow
+# sync would get killed by the next scheduled run, leaving zombie rows in
+# sync_runs. Now we let a long sync finish; the next one queues behind it.
+# Only one sync runs at a time per the group key.
+concurrency:
+  group: vendor-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Wake Render dyno (best-effort, non-blocking)
+        if: ${{ env.API_BASE != '' }}
+        env:
+          API_BASE: ${{ secrets.API_BASE }}
+        # Don't fail the sync if Render is slow/down — the dashboard wake-up
+        # is a nice-to-have, the sync itself is what matters here.
+        continue-on-error: true
+        run: |
+          curl -fsS -m 30 "$API_BASE/health" > /dev/null && echo "render woke" || echo "render ping failed (non-fatal)"
+
+      - name: Run Hunar sync
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HUNAR_API_KEY: ${{ secrets.HUNAR_API_KEY }}
+          # No spammy logs in CI, but still capture the per-run summary
+          LOG_LEVEL: INFO
+          PYTHONUNBUFFERED: '1'
+        run: |
+          python -m scripts.run_sync --vendor hunar
